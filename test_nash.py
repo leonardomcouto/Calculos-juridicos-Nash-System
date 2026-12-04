@@ -1,0 +1,408 @@
+import pytest
+import pandas as pd
+import nash 
+import os
+import openpyxl
+
+# Carrega o Pandas dentro do nash.py antes de rodar os testes
+nash.preload_heavy_libs()
+
+# --- 1. AMBIENTE CONTROLADO (MOCKS) ---
+@pytest.fixture
+def mock_tjmg():
+    # Cria uma inflação simulada cravada em 1% ao mês para testarmos a matemática pura.
+    dates = pd.date_range(start='2020-01-01', end='2026-12-01', freq='MS')
+    indices = [1.0 * (1.01 ** i) for i in range(len(dates))][::-1] 
+    return pd.DataFrame({'DATA_REF': dates, 'ÍNDICE': indices}).set_index('DATA_REF')
+
+@pytest.fixture
+def mock_bcb():
+    # Congela todas as taxas do governo em exatos 1% ao mês para testes blindados.
+    dates = pd.date_range(start='2020-01-01', end='2026-12-01', freq='MS')
+    df_fixo = pd.DataFrame({'VALOR': [0.01]*len(dates)}, index=dates)
+    return {
+        'SELIC': df_fixo.rename(columns={'VALOR': 'SELIC'}),
+        'IPCA': df_fixo.rename(columns={'VALOR': 'IPCA'}),
+        'TAXA_LEGAL': df_fixo.rename(columns={'VALOR': 'TAXA_LEGAL'}), 
+        'IPCA_E': df_fixo.rename(columns={'VALOR': 'IPCA_E'}),
+        'POUPANCA': df_fixo.rename(columns={'VALOR': 'POUPANCA'})
+    }
+
+# --- 2. TESTES DAS REGRAS INDIVIDUAIS ---
+def test_r1_tjmg_mais_1_porcento(mock_tjmg):
+    d_inicio = pd.to_datetime('2023-01-01')
+    d_fim = pd.to_datetime('2023-11-01') # 10 meses
+    f_cm, f_jur = nash.calc_tjmg_juros(mock_tjmg, d_inicio, d_inicio, d_fim)
+    assert f_jur == pytest.approx(0.10)
+    assert f_cm == pytest.approx(1.01 ** 10)
+
+def test_r2_selic_pura(mock_bcb):
+    d_inicio = pd.to_datetime('2023-01-01')
+    d_fim = pd.to_datetime('2023-03-01') # 3 meses
+    f_cm, f_jur = nash.calc_selic_pura(mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm == 1.0 
+    assert f_jur == pytest.approx((1.01 ** 3) - 1.0) 
+
+def test_r3_tjmg_selic(mock_tjmg, mock_bcb):
+    d_inicio = pd.to_datetime('2024-06-01')
+    d_fim = pd.to_datetime('2024-10-01')
+    f_cm, f_jur = nash.calc_tjmg_juros_selic(mock_tjmg, mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur > 0.0
+
+def test_r4_tjmg_leinova(mock_tjmg, mock_bcb):
+    d_inicio = pd.to_datetime('2024-06-01')
+    d_fim = pd.to_datetime('2024-10-01')
+    f_cm, f_jur = nash.calc_tjmg_leinova(mock_tjmg, mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur > 0.0
+
+def test_r5_tema_1368_transicao(mock_bcb):
+    d_inicio = pd.to_datetime('2024-06-01')
+    d_fim = pd.to_datetime('2024-10-01') 
+    f_cm, f_jur = nash.calc_selic_leinova(mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur >= 0.0
+
+def test_r6_leinova_pura(mock_bcb):
+    d_inicio = pd.to_datetime('2024-06-01')
+    d_fim = pd.to_datetime('2024-10-01')
+    f_cm, f_jur = nash.calc_leinova_pura(mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur == 0.0
+
+def test_r7_taxalegal_retroativa(mock_tjmg, mock_bcb):
+    d_inicio = pd.to_datetime('2024-06-01')
+    d_fim = pd.to_datetime('2024-10-01')
+    f_cm, f_jur = nash.calc_tjmg_taxalegal_retroativa(mock_tjmg, mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur == 0.0 
+
+def test_fazenda_publica(mock_bcb):
+    d_inicio = pd.to_datetime('2021-10-01')
+    d_fim = pd.to_datetime('2022-03-01')
+    f_cm, f_jur = nash.calc_fazenda_publica(mock_bcb, d_inicio, d_inicio, d_fim)
+    assert f_cm > 1.0
+    assert f_jur > 0.0
+
+# --- 3. TESTES DE LÓGICAS COMPLEXAS ---
+def test_delta_conta_grafica_sem_anatocismo():
+    jur_t1 = 0.10
+    jur_t2 = 0.15
+    f_jur_delta = jur_t2 - jur_t1
+    assert f_jur_delta == pytest.approx(0.05) 
+
+def test_exito_proveito_economico():
+    v_pedido_inicial = 10000.0
+    f_cm_pedido = 1.5
+    f_jur_pedido = 0.50 
+    risco_atualizado_total = (v_pedido_inicial * f_cm_pedido) * (1 + f_jur_pedido) 
+    
+    val_princ_condenacao = 5000.0
+    val_jur_condenacao = 1000.0
+    total_condenacao = val_princ_condenacao + val_jur_condenacao 
+    
+    proveito = max(0, risco_atualizado_total - total_condenacao)
+    
+    assert risco_atualizado_total == 22500.0
+    assert proveito == 16500.0 
+
+def test_limpeza_de_moeda():
+    assert nash.limpar_moeda("1.500,50") == 1500.50
+    assert nash.limpar_moeda("800,25") == 800.25
+    assert nash.limpar_moeda("500") == 500.0
+    assert nash.limpar_moeda("NaN") == 0.0
+
+def test_integracao_custas_leinova_com_conta_grafica(tmp_path):
+    # 1. Cria os dados do cenário que causava o erro
+    df_param = pd.DataFrame([
+        ['Processo', 'Teste Sincronizacao Custas'],
+        ['Justiça Gratuita', 'NÃO'],
+        ['Atuação', 'AUTOR'],
+        ['Data do Trânsito', '19/06/2024'],
+        ['Proporção Custas (%)', '100%'],
+    ]).set_index(0)
+    
+    df_danos = pd.DataFrame({
+        'ID / Folha': ['DANO-1'], 'Descrição': ['Dano Principal'], 
+        'Data Desembolso': ['20/10/2018'], 'Valor Histórico': [1000.0], 
+        'Regra': ['R1']
+    })
+    
+    df_custas = pd.DataFrame({
+        'ID / Folha': ['CUSTA-1'], 'Descrição': ['Custas Iniciais'], 
+        'Data Desembolso': ['16/04/2021'], 'Valor Histórico': [464.64]
+    })
+    
+    df_deducoes = pd.DataFrame({
+        'Data bloqueio/deposito': ['05/09/2025'], 'Valor': [450.0]
+    })
+    
+    # 2. Guarda a folha de cálculo falsa numa pasta temporária do pytest
+    input_file = tmp_path / "entrada_teste_luciana.xlsx"
+    output_file = tmp_path / "Laudo_entrada_teste_luciana.xlsx"
+    
+    with pd.ExcelWriter(input_file) as writer:
+        df_param.to_excel(writer, sheet_name='Parametros', header=False)
+        df_danos.to_excel(writer, sheet_name='Danos', index=False)
+        df_custas.to_excel(writer, sheet_name='Custas', index=False)
+        df_deducoes.to_excel(writer, sheet_name='Deducoes', index=False)
+        
+    # 3. Executa o motor do Nash System (como Path objects simulando o subprocess)
+    nash.executar_nash(input_file, output_file)
+    
+    # 4. Lê o Laudo gerado para validar a correção matemática
+    assert output_file.exists(), "O laudo de liquidação não foi gerado!"
+    
+    wb = openpyxl.load_workbook(output_file)
+    ws = wb['Laudo de Liquidação']
+    
+    achou_tabela_custas = False
+    regra_aplicada = ""
+    valor_exigivel = 0.0
+    
+    for row in ws.iter_rows(values_only=True):
+        col0 = str(row[0]) if row[0] else ""
+        if "CUSTAS E DESPESAS PROCESSUAIS" in col0:
+            achou_tabela_custas = True
+            
+        if achou_tabela_custas and col0 == 'CUSTA-1':
+            regra_aplicada = str(row[6]) 
+            valor_exigivel = float(row[7]) 
+            break
+            
+    # Aserções de auditoria atualizadas para a v3.0
+    assert "Lei 14.905" in regra_aplicada, f"Erro: A regra das custas não foi fixada na Lei Nova. Registou: {regra_aplicada}"
+    assert valor_exigivel > 0.0, "Erro Crítico: O valor exigível das custas ficou a zeros na Conta Gráfica!"
+    assert valor_exigivel > 464.64, "Erro: O valor exigível não sofreu atualização monetária."
+
+# --- 4. REGRESSÕES DA v4.6.4 (dados sintéticos; taxas distintas para separar correção de juros) ---
+# TJMG sintético: 1% a.m. | IPCA: 0,4% a.m. | Selic: 1% a.m. Assim, um fator "só de correção"
+# que contenha Selic fica visivelmente diferente do IPCA puro.
+@pytest.fixture
+def mock_tjmg_longo():
+    dates = pd.date_range(start='2015-01-01', end='2030-12-01', freq='MS')
+    indices = [1.01 ** i for i in range(len(dates))][::-1]
+    return pd.DataFrame({'ÍNDICE': indices}, index=dates)
+
+@pytest.fixture
+def mock_bcb_distinto():
+    dates = pd.date_range(start='2015-01-01', end='2030-12-01', freq='MS')
+    serie = lambda nome, taxa: pd.DataFrame({nome: [taxa] * len(dates)}, index=dates)
+    return {'SELIC': serie('SELIC', 0.01), 'IPCA': serie('IPCA', 0.004), 'TAXA_LEGAL': serie('TAXA_LEGAL', 0.006),
+            'IPCA_E': serie('IPCA_E', 0.004), 'POUPANCA': serie('POUPANCA', 0.005)}
+
+PROPOSITURA = pd.to_datetime('2020-01-15')
+DATA_FIM = pd.to_datetime('2025-01-10')  # 61 meses de IPCA (01/2020 a 01/2025, inclusive)
+
+def test_correcao_pura_r1_usa_so_tabela_tjmg(mock_tjmg_longo, mock_bcb_distinto):
+    # R1: tabela CGJ/TJMG de 01/2020 a 01/2025 = 60 variações mensais de 1%.
+    f = nash.fator_correcao_monetaria_pura('R1', mock_tjmg_longo, mock_bcb_distinto, PROPOSITURA, DATA_FIM)
+    assert f == pytest.approx(1.01 ** 60)
+
+@pytest.mark.parametrize('regra', ['R2', 'R5', 'R6'])
+def test_correcao_pura_regras_selic_e_lei_nova_usam_ipca(regra, mock_tjmg_longo, mock_bcb_distinto):
+    # Honorários sobre o valor da causa (art. 85, §2º, CPC): só correção. A Selic não pode
+    # entrar, pois embute juros. Esperado: IPCA de 61 meses.
+    f = nash.fator_correcao_monetaria_pura(regra, mock_tjmg_longo, mock_bcb_distinto, PROPOSITURA, DATA_FIM)
+    assert f == pytest.approx(1.004 ** 61)
+
+@pytest.mark.parametrize('regra', ['R3', 'R4', 'R7'])
+def test_correcao_pura_regras_de_transicao(regra, mock_tjmg_longo, mock_bcb_distinto):
+    # TJMG de 01/2020 a 08/2024 (55 variações) e IPCA de 09/2024 a 01/2025 (5 meses), conforme
+    # art. 389, parágrafo único, do CC (redação da Lei 14.905/24).
+    f = nash.fator_correcao_monetaria_pura(regra, mock_tjmg_longo, mock_bcb_distinto, PROPOSITURA, DATA_FIM)
+    assert f == pytest.approx((1.01 ** 55) * (1.004 ** 5))
+
+def test_r5_nao_duplica_ipca_quando_juros_comecam_apos_corte(mock_bcb_distinto):
+    # Correção de 01/2023; juros de 03/2025; cálculo em 06/2025.
+    # IPCA esperado: 01/2023 a 06/2025 = 30 meses, cada um contado uma única vez.
+    # Juros (taxa legal = Selic - IPCA = 0,6%) de 03/2025 a 06/2025 = 4 meses = 2,4%.
+    f_cm, f_jur = nash.calc_selic_leinova(mock_bcb_distinto, pd.to_datetime('2023-01-10'), pd.to_datetime('2025-03-10'), pd.to_datetime('2025-06-10'))
+    assert f_cm == pytest.approx(1.004 ** 30)
+    assert f_jur == pytest.approx(0.024)
+
+def test_parse_percent():
+    assert nash.parse_percent('10') == pytest.approx(0.10)
+    assert nash.parse_percent('10%') == pytest.approx(0.10)
+    assert nash.parse_percent('1%') == pytest.approx(0.01)       # antes virava 100%
+    assert nash.parse_percent('0,5%') == pytest.approx(0.005)
+    assert nash.parse_percent(0.2) == pytest.approx(0.20)         # célula Excel em formato %
+    assert nash.parse_percent(20) == pytest.approx(0.20)
+    with pytest.raises(nash.EntradaInvalidaError):
+        nash.parse_percent('dez')                                 # antes virava 100% em silêncio
+
+
+def _executar_com_mocks(tmp_path, monkeypatch, tjmg, bcb, params, danos, custas=None):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: bcb)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    custas = custas or {'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame(params).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame(danos).to_excel(w, sheet_name='Danos', index=False)
+        pd.DataFrame(custas).to_excel(w, sheet_name='Custas', index=False)
+    return nash.executar_nash(entrada, saida)
+
+DANOS_SINTETICOS = {'ID / Folha': ['1'], 'Descrição': ['Dano'], 'Data Desembolso': ['10/01/2021'],
+                    'Valor Histórico': [10000.0], 'Regra': ['R5'], 'Valor Pedido Inicial': [12000.0]}
+
+def test_honorarios_valor_causa_sem_juros_no_motor(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [['Processo', 'SINTETICO'], ['Base Honorários', 'VALOR DA CAUSA'], ['Valor Causa Original', '1000'],
+              ['Data Propositura', '15/01/2020'], ['Honorários Sucumbência (%)', '10']]
+    res = _executar_com_mocks(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params, DANOS_SINTETICOS)
+    hoje = pd.Timestamp.today()
+    meses_ipca = (hoje.year - 2020) * 12 + hoje.month  # 01/2020 até o mês atual, inclusive
+    assert res['total_honorarios_atualizado'] == pytest.approx(round(1000 * (1.004 ** meses_ipca) * 0.10, 2), abs=0.01)
+
+def test_valor_causa_sem_data_propositura_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [['Processo', 'SINTETICO'], ['Base Honorários', 'VALOR DA CAUSA'], ['Valor Causa Original', '1000']]
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_com_mocks(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params, DANOS_SINTETICOS)
+
+def test_termo_juros_citacao_sem_data_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [['Processo', 'SINTETICO'], ['Termo Inicial Juros', 'Citação']]
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_com_mocks(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params, DANOS_SINTETICOS)
+
+def test_relatorio_viabilidade_traz_valores_atualizados(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [['Processo', 'SINTETICO'], ['Atuação', 'AUTOR']]
+    custas = {'ID / Folha': ['c'], 'Descrição': ['custa'], 'Data Desembolso': ['10/02/2021'], 'Valor Histórico': [9000.0]}
+    _executar_com_mocks(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params, DANOS_SINTETICOS, custas)
+    relatorio = next(tmp_path.glob('Relatorio_*'))
+    ws = openpyxl.load_workbook(relatorio).active
+    assert ws['C7'].value > 10000  # pedido/condenação atualizados (antes: 0)
+    assert ws['C8'].value > 9000   # custas atualizadas (antes: 0)
+
+
+# --- 5. QUEBRA DE ACORDO COM BLOQUEIOS (v4.6.6) ---
+# Antes, o módulo de acordo ignorava a aba 'Deducoes'. Agora a dívida é consolidada na data do
+# 1º bloqueio e cada bloqueio é imputado primeiro nos juros e depois no capital (art. 354 do CC).
+MODALIDADE_NOMINAL = '2. Com Vencimento Antecipado (Abatimento Nominal na Quebra)'
+MODALIDADE_CONTA_CORRENTE = '1. Com Vencimento Antecipado (Conta Corrente / Art. 354 CC)'
+
+def _executar_acordo(tmp_path, monkeypatch, tjmg, bcb, modalidade, bloqueios):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: bcb)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame([['Processo', 'SINTETICO']]).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame({'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}).to_excel(w, sheet_name='Custas', index=False)
+        pd.DataFrame({'ID / Folha': [f'B{i}' for i in range(len(bloqueios))], 'Data bloqueio/deposito': [d for d, _ in bloqueios],
+                      'Valor': [v for _, v in bloqueios]}).to_excel(w, sheet_name='Deducoes', index=False)
+        pd.DataFrame([['Modalidade de Vencimento', modalidade], ['Data do Acordo Original', '10/01/2025'], ['Data do Inadimplemento', '10/04/2025'],
+                      ['Valor Original Confessado (Sem Desconto)', '12000'], ['Regra de Atualização Pós-Quebra', 'R1'],
+                      ['Multa Moratória Contratual (%)', '20'], ['Honorários de Retomada/Execução (%)', '20']]).set_index(0).to_excel(w, sheet_name='Acordo_Params', header=False)
+        pd.DataFrame({'Identificação / Parcela': ['P1', 'P2', 'P3'], 'Data do Pagamento': ['10/01/2025', '10/02/2025', '10/03/2025'],
+                      'Valor Pago (R$)': [1000.0] * 3}).to_excel(w, sheet_name='Acordo_Pagas', index=False)
+    res = nash.executar_nash(entrada, saida)
+    ws = openpyxl.load_workbook(next(tmp_path.glob('Quebra_de_Acordo_*.xlsx'))).active
+    return res, [r for r in ws.iter_rows(values_only=True)]
+
+def _linha(linhas, texto):
+    return next(r for r in linhas if r[1] and texto in str(r[1]))
+
+def test_acordo_bloqueio_imputa_juros_e_depois_capital(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Modalidade 2, R1 (TJMG sintético 1% a.m. + juros 1% a.m.):
+    # saldo base 12.000 - 3.000 = 9.000; de 04/2025 a 06/2025: fator 1,01^2 = 1,0201 -> 9.180,90;
+    # juros 2% -> 183,62; multa 20% e honorários 20% sobre 9.364,52 = 1.872,90 cada.
+    # Consolidado em 10/06/2025: 9.364,52 + 1.872,90 + 1.872,90 = 13.110,32.
+    # Bloqueio de 3.000: quita os juros (183,62) e 2.816,38 do capital -> capital 10.110,32, juros 0.
+    _, linhas = _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/06/2025', 3000.0)])
+    consolidada = _linha(linhas, 'Dívida consolidada')
+    assert consolidada[6] == pytest.approx(13110.32, abs=0.01)
+    bloqueio = _linha(linhas, 'Bloqueio/Depósito')
+    assert bloqueio[2] == pytest.approx(10110.32, abs=0.01)  # principal + multa + honorários
+    assert bloqueio[4] == pytest.approx(0.0, abs=0.01)        # juros quitados primeiro
+    assert bloqueio[5] == pytest.approx(3000.0)
+
+def test_acordo_bloqueio_reduz_total_nas_duas_modalidades(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    for modalidade in (MODALIDADE_NOMINAL, MODALIDADE_CONTA_CORRENTE):
+        sem_dir, com_dir = tmp_path / (modalidade[:1] + 'sem'), tmp_path / (modalidade[:1] + 'com')
+        sem_dir.mkdir(); com_dir.mkdir()
+        _, sem = _executar_acordo(sem_dir, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, modalidade, [])
+        _, com = _executar_acordo(com_dir, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, modalidade, [('10/06/2025', 3000.0)])
+        total_sem = next(r[6] for r in sem if r[0] and 'TOTAL GERAL' in str(r[0]))
+        total_com = next(r[6] for r in com if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0]))
+        assert total_com < total_sem - 3000  # o bloqueio, atualizado até hoje, vale mais que R$ 3.000
+
+def test_acordo_bloqueio_maior_que_divida_aponta_excesso(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Excesso = 50.000 - 13.110,32 (dívida consolidada) = 36.889,68.
+    res, linhas = _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/06/2025', 50000.0)])
+    assert _linha(linhas, 'RESTITUIR')[5] == pytest.approx(36889.68, abs=0.01)
+    assert next(r[6] for r in linhas if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0])) == pytest.approx(0.0)
+
+def test_acordo_bloqueio_anterior_a_quebra_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_acordo(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, MODALIDADE_NOMINAL, [('10/02/2025', 1000.0)])
+
+
+# --- 6. PAGAMENTO PARCIAL DO ART. 523, §2º, CPC (v4.6.7) ---
+# Critério do escritório: multa e honorários de 10% incidem sobre o saldo restante atualizado até
+# hoje (correção + juros), já líquido do pagamento parcial, que é abatido na sua data (juros
+# primeiro, art. 354 CC). Antes, o valor pago era subtraído pelo valor nominal, sem atualização.
+PARAMS_PARCIAL = [['Processo', 'SINTETICO'], ['Honorários Sucumbência (%)', '0'], ['Pagamento Voluntário 15d', 'Parcial'],
+                  ['Valor Pagamento Parcial (R$)', '4000'], [nash.CAMPO_DATA_PAGAMENTO_PARCIAL, '10/03/2025']]
+DANO_PARCIAL = {'ID / Folha': ['1'], 'Descrição': ['Dano'], 'Data Desembolso': ['10/01/2025'], 'Valor Histórico': [10000.0], 'Regra': ['R1']}
+
+def _executar_parcial(tmp_path, monkeypatch, tjmg, bcb, params, deducoes=None):
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: tjmg)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: bcb)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada, saida = tmp_path / 'entrada.xlsx', tmp_path / 'laudo entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame(params).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame(DANO_PARCIAL).to_excel(w, sheet_name='Danos', index=False)
+        pd.DataFrame({'ID / Folha': [], 'Descrição': [], 'Data Desembolso': [], 'Valor Histórico': []}).to_excel(w, sheet_name='Custas', index=False)
+        pd.DataFrame(deducoes or {'ID / Folha': [], 'Data bloqueio/deposito': [], 'Valor': []}).to_excel(w, sheet_name='Deducoes', index=False)
+    res = nash.executar_nash(entrada, saida)
+    ws = openpyxl.load_workbook(saida).active
+    final = next(r[7] for r in ws.iter_rows(values_only=True) if r[0] and 'SALDO DEVEDOR FINAL' in str(r[0]))
+    return res, final
+
+def _esperado_parcial():
+    # Saldo de 6.405,02 em 03/2025, atualizado até o mês atual pela R1 (n meses), + 20% (multa e hon. 523).
+    hoje = pd.Timestamp.today()
+    n = (hoje.year - 2025) * 12 + hoje.month - 3
+    return 6405.02 * (1.01 ** n) * (1 + 0.01 * n) * 1.20
+
+def test_parcial_523_incide_sobre_saldo_restante_atualizado(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    res, final = _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, PARAMS_PARCIAL)
+    assert final == pytest.approx(_esperado_parcial(), abs=0.05)
+    # Honorários do 523 (10% do saldo restante) entram no total de honorários do painel.
+    assert res['total_honorarios_atualizado'] == pytest.approx(_esperado_parcial() / 1.2 * 0.10, abs=0.05)
+
+def test_parcial_523_ja_lancado_na_aba4_nao_desconta_duas_vezes(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    deducoes = {'ID / Folha': ['DEP-1'], 'Data bloqueio/deposito': ['10/03/2025'], 'Valor': [4000.0]}
+    _, final = _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, PARAMS_PARCIAL, deducoes)
+    assert final == pytest.approx(_esperado_parcial(), abs=0.05)
+
+def test_parcial_523_sem_data_gera_erro(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    params = [linha for linha in PARAMS_PARCIAL if linha[0] != nash.CAMPO_DATA_PAGAMENTO_PARCIAL]
+    with pytest.raises(nash.EntradaInvalidaError):
+        _executar_parcial(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto, params)
+
+def test_acordo_parcial_523_incide_sobre_restante(tmp_path, monkeypatch, mock_tjmg_longo, mock_bcb_distinto):
+    # Quebra de acordo (modalidade 2): sem 523 na consolidação; o pagamento parcial de 3.000 em
+    # 10/06/2025 abate a dívida consolidada (13.110,32) e a multa/honorários de 10% incidem sobre o
+    # saldo restante de hoje. Antes, "Parcial" era tratado como "Não" (10% sobre o total).
+    monkeypatch.setattr(nash, 'carregar_tjmg', lambda: mock_tjmg_longo)
+    monkeypatch.setattr(nash, 'carregar_taxas_bcb', lambda _d: mock_bcb_distinto)
+    monkeypatch.setattr(nash, 'converter_para_pdf', lambda _p: False)
+    entrada = tmp_path / 'entrada.xlsx'
+    with pd.ExcelWriter(entrada) as w:
+        pd.DataFrame([['Processo', 'SINTETICO'], ['Pagamento Voluntário 15d', 'Parcial'], ['Valor Pagamento Parcial (R$)', '3000'],
+                      [nash.CAMPO_DATA_PAGAMENTO_PARCIAL, '10/06/2025']]).set_index(0).to_excel(w, sheet_name='Parametros', header=False)
+        pd.DataFrame([['Modalidade de Vencimento', MODALIDADE_NOMINAL], ['Data do Acordo Original', '10/01/2025'], ['Data do Inadimplemento', '10/04/2025'],
+                      ['Valor Original Confessado (Sem Desconto)', '12000'], ['Regra de Atualização Pós-Quebra', 'R1']]).set_index(0).to_excel(w, sheet_name='Acordo_Params', header=False)
+        pd.DataFrame({'Identificação / Parcela': ['P1', 'P2', 'P3'], 'Data do Pagamento': ['10/01/2025', '10/02/2025', '10/03/2025'],
+                      'Valor Pago (R$)': [1000.0] * 3}).to_excel(w, sheet_name='Acordo_Pagas', index=False)
+    nash.executar_nash(entrada, tmp_path / 'laudo entrada.xlsx')
+    linhas = list(openpyxl.load_workbook(next(tmp_path.glob('Quebra_de_Acordo_*.xlsx'))).active.iter_rows(values_only=True))
+    assert _linha(linhas, 'Dívida consolidada')[6] == pytest.approx(13110.32, abs=0.01)  # sem 523 na consolidação
+    assert _linha(linhas, 'Pagamento parcial')[2] == pytest.approx(10110.32, abs=0.01)
+    saldo_antes_523 = _linha(linhas, 'Atualização final')[6]
+    assert _linha(linhas, 'Multa Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.10, abs=0.02)
+    assert _linha(linhas, 'Honorários Art. 523, §2º')[6] == pytest.approx(saldo_antes_523 * 1.20, abs=0.02)
